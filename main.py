@@ -17,21 +17,71 @@ from src.embeddings import (
 )
 from src.models import Document
 from src.store import EmbeddingStore
+from src.chunking import SentenceChunker  # hoặc chunker khác
+from src.chunking import RecursiveChunker
 
 SAMPLE_FILES = [
-    "data/python_intro.txt",
-    "data/vector_store_notes.md",
-    "data/rag_system_design.md",
-    "data/customer_support_playbook.txt",
-    "data/chunking_experiment_report.md",
-    "data/vi_retrieval_notes.md",
+    "data/dataset/vf8-1.md",
+    "data/dataset/vf8-2.md",
+    "data/dataset/vf8-3.md",
+    "data/dataset/vf8-4.md",
+    "data/dataset/vf8-5.md",
 ]
+
+
+_CATEGORY_KEYWORDS: dict[str, list[str]] = {
+    "charging": [
+        "sạc", "charging", "charge", "battery charging", "pin sạc",
+        "cổng sạc", "charge port", "ngắt sạc",
+    ],
+    "battery": [
+        "battery", "pin", "high voltage", "hv battery", "lithium",
+        "điện áp cao", "12v", "ắc-quy", "stored energy", "năng lượng lưu trữ",
+    ],
+    "safety": [
+        "safety", "warning", "danger", "caution", "airbag", "túi khí",
+        "cảnh báo", "nguy hiểm", "ứng phó khẩn cấp", "first responder",
+        "rescue", "cứu hộ", "fire", "cháy", "submersion", "ngập nước",
+    ],
+    "operation": [
+        "khởi động", "vận hành", "starting", "shutting down", "drive",
+        "lái xe", "steering", "vô lăng", "braking", "phanh", "ghế",
+        "seat", "mirror", "gương", "window", "cửa sổ", "door", "cửa",
+        "locking", "khóa", "key", "chìa khóa",
+    ],
+    "maintenance": [
+        "maintenance", "bảo dưỡng", "fluid", "tire", "wheel", "bánh xe",
+        "cleaning", "vệ sinh", "schedule", "lịch bảo dưỡng",
+    ],
+    "troubleshooting": [
+        "troubleshooting", "error", "fix", "hotfix", "reset", "lỗi",
+        "sửa", "wrench", "issue", "problem", "malfunction",
+    ],
+    "navigation": [
+        "navigation", "gps", "map", "bản đồ", "infotainment",
+        "touchscreen", "màn hình", "display", "head up",
+    ],
+    "adas": [
+        "adas", "cruise control", "lane", "collision", "park assist",
+        "camera", "radar", "driver monitoring", "driving aids",
+    ],
+}
+
+
+def _detect_category(heading: str) -> str:
+    """Map a section heading to a category using keyword matching."""
+    h = heading.lower()
+    for category, keywords in _CATEGORY_KEYWORDS.items():
+        if any(kw in h for kw in keywords):
+            return category
+    return "general"
 
 
 def load_documents_from_files(file_paths: list[str]) -> list[Document]:
     """Load documents from file paths for the manual demo."""
     allowed_extensions = {".md", ".txt"}
     documents: list[Document] = []
+    chunker = RecursiveChunker(chunk_size=400)  # ← chọn chunker ở đây
 
     for raw_path in file_paths:
         path = Path(raw_path)
@@ -45,13 +95,51 @@ def load_documents_from_files(file_paths: list[str]) -> list[Document]:
             continue
 
         content = path.read_text(encoding="utf-8")
-        documents.append(
-            Document(
-                id=path.stem,
-                content=content,
-                metadata={"source": str(path), "extension": path.suffix.lower()},
-            )
-        )
+
+        # Track headings (H2 and H3) to assign category per chunk
+        current_heading = ""
+        lines = content.splitlines()
+        heading_positions: list[tuple[int, str]] = []
+        for lineno, line in enumerate(lines):
+            if line.startswith("### "):
+                heading_positions.append((lineno, line[4:].strip()))
+            elif line.startswith("## ") and not line.startswith("### "):
+                h = line[3:].strip()
+                # Skip generic headings that carry no category info
+                if h.lower() not in ("content", "summary"):
+                    heading_positions.append((lineno, h))
+
+        chunks = chunker.chunk(content)
+
+        # Map each chunk back to the nearest H2 heading above it
+        char_offset = 0
+        heading_idx = 0
+        for i, chunk in enumerate(chunks):
+            # Advance heading pointer based on where chunk appears in text
+            chunk_start = content.find(chunk, char_offset)
+            if chunk_start == -1:
+                chunk_start = char_offset
+            chunk_line = content[:chunk_start].count("\n")
+            while (
+                heading_idx + 1 < len(heading_positions)
+                and heading_positions[heading_idx + 1][0] <= chunk_line
+            ):
+                heading_idx += 1
+            if heading_positions:
+                current_heading = heading_positions[heading_idx][1]
+            char_offset = chunk_start + len(chunk)
+
+            category = _detect_category(current_heading)
+            documents.append(Document(
+                id=f"{path.stem}_chunk_{i}",
+                content=chunk,
+                metadata={
+                    "source": path.stem,
+                    "extension": path.suffix.lower(),
+                    "section": current_heading,
+                    "category": category,
+                },
+            ))
 
     return documents
 
@@ -106,16 +194,17 @@ def run_manual_demo(question: str | None = None, sample_files: list[str] | None 
     print(f"\nStored {store.get_collection_size()} documents in EmbeddingStore")
     print("\n=== EmbeddingStore Search Test ===")
     print(f"Query: {query}")
-    search_results = store.search(query, top_k=3)
+    search_results = store.search(query, top_k=5)
     for index, result in enumerate(search_results, start=1):
-        print(f"{index}. score={result['score']:.3f} source={result['metadata'].get('source')}")
+        meta = result['metadata']
+        print(f"{index}. score={result['score']:.3f} source={meta.get('source')} category={meta.get('category')} section={meta.get('section', '')[:50]}")
         print(f"   content preview: {result['content'][:120].replace(chr(10), ' ')}...")
 
     print("\n=== KnowledgeBaseAgent Test ===")
     agent = KnowledgeBaseAgent(store=store, llm_fn=demo_llm)
     print(f"Question: {query}")
     print("Agent answer:")
-    print(agent.answer(query, top_k=3))
+    print(agent.answer(query, top_k=5))
     return 0
 
 
